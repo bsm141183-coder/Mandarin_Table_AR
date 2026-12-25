@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Мандарин на столе — мобильная AR</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f2e6;color:#233c30;font:16px/1.5 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:clamp(18px,4vw,48px)}h1{font-size:clamp(35px,6vw,68px);line-height:1;margin:0 0 14px;letter-spacing:-.055em}p{margin:0 0 16px}
+.layout{display:grid;grid-template-columns:2fr 1fr;gap:18px;align-items:start}
+.board{overflow:hidden;border-radius:24px;background:#193f32;position:relative}
+canvas{width:100%;display:block;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+.panel{padding:22px;border:1px solid #d9d7c8;border-radius:24px;background:#fffdf6}
+.controls{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}button{font:inherit;font-weight:650;border-radius:10px;padding:9px 13px;border:1px solid #32624b;background:#eaf2e7;color:#233c30;cursor:pointer}button:first-child{background:#28543e;color:white}button:disabled{opacity:.65;cursor:wait}button:focus-visible{outline:3px solid #b46326;outline-offset:3px}
+ol{padding-left:22px;margin-bottom:0}.status{min-height:3em;font-size:.92rem}.progress{margin-top:10px;font-weight:700}.small{font-size:.88rem}
+@media(max-width:760px){.layout{grid-template-columns:1fr}.panel{padding:16px}}
+#marker{max-width:360px;color:#233c30;margin-top:22px}#marker svg{display:block;width:100%;height:auto;background:white}
+@media print{body{background:white}main{padding:0}main> :not(#marker),#marker button{display:none!important}#marker{display:block!important;max-width:none;width:160mm;margin:16mm auto;print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+</style>
+<main>
+<h1>Мандарин на столе</h1>
+<p>Положи цветную метку на стол и направь на неё заднюю камеру телефона.</p>
+<div class="layout">
+  <section>
+    <div class="board"><canvas id="scene" width="600" height="480" aria-label="Интерактивный мандарин"></canvas></div>
+    <p class="progress" id="progress" role="status">Снято частей кожуры — 0 из 4</p>
+  </section>
+  <aside class="panel">
+    <div class="controls"><button id="camera">Включить камеру</button><button id="reset">Заново</button></div>
+    <p class="status" id="status" role="status">Включи заднюю камеру и покажи ей все три точки метки.</p>
+    <video id="video" autoplay muted playsinline hidden></video>
+    <ol>
+      <li>Наведи указательный палец на светлую точку.</li>
+      <li>Соедини его с большим пальцем, чтобы захватить кожуру.</li>
+      <li>Потяни от центра и разожми пальцы. Повтори для остальных частей.</li>
+    </ol>
+    <p class="small" style="margin:14px 0 0">Держи метку целиком в кадре. Для распознавания руки нужен интернет. Видео обрабатывается на устройстве.</p>
+  </aside>
+</div>
+<section id="marker">
+  <h2>Метка для стола</h2>
+  <p>Распечатай её в цвете или открой на другом экране. Поверни метку красной и зелёной точками от себя.</p>
+  <svg viewBox="0 0 240 205" aria-label="Метка с красной, зелёной и синей точками">
+    <rect width="240" height="205" fill="white" stroke="#ccc"/>
+    <circle cx="30" cy="30" r="17" fill="#f01f37"/>
+    <circle cx="210" cy="30" r="17" fill="#12c442"/>
+    <circle cx="30" cy="175" r="17" fill="#205af0"/>
+  </svg>
+  <button type="button" onclick="window.print()" style="margin-top:12px">Распечатать метку</button>
+</section>
+</main>
+<script>
+const scene = document.querySelector('#scene');
+const ctx = scene.getContext('2d');
+const video = document.querySelector('#video');
+const camera = document.querySelector('#camera');
+const status = document.querySelector('#status');
+const progress = document.querySelector('#progress');
+const sample = document.createElement('canvas');
+sample.width=240;sample.height=180;
+const sampleCtx=sample.getContext('2d',{willReadFrequently:true});
+const center = {x:300,y:240};
+const radius = 118;
+const travel = 85;
+const parts = Array.from({length:4}, (_, i) => {
+  const angle = -3 * Math.PI / 4 + i * Math.PI / 2;
+  return {angle, x:Math.cos(angle), y:Math.sin(angle), amount:0, removed:false};
+});
+let grab, hand, pinched = false, pointer, model, stream, anchor, frame = 0, lastTime = -1;
+const distance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y);
+const clamp = (x,min,max) => Math.max(min,Math.min(max,x));
+function handle(part) {
+  return {x:center.x+part.x*(83+part.amount),y:center.y+part.y*(83+part.amount)};
+}
+function target(point) {
+  if (!point) return;
+  return parts.find(part => !part.removed && distance(point,handle(part)) < 45);
+}
+function start(point, source) {
+  const part = target(point);
+  if (part && !grab) grab = {part, point, source};
+}
+function move(point, source) {
+  if (grab?.source !== source) return;
+  const {part, point:origin} = grab;
+  part.amount = clamp((point.x-origin.x)*part.x+(point.y-origin.y)*part.y,0,travel);
+}
+function finish(source, commit) {
+  if (grab?.source !== source) return;
+  const {part} = grab;
+  part.removed = commit && part.amount >= 60;
+  part.amount = 0;
+  grab = undefined;
+  const count = parts.filter(item => item.removed).length;
+  progress.textContent = count === 4 ? 'Мандарин раскрыт! Все дольки видны.' : 'Снято частей кожуры — '+count+' из 4';
+}
+function dot(x,y,r,color) {
+  ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+}
+function cameraBounds() {
+  const scale=Math.max(scene.width/video.videoWidth,scene.height/video.videoHeight);
+  const width=video.videoWidth*scale,height=video.videoHeight*scale;
+  return {width,height,x:(scene.width-width)/2,y:(scene.height-height)/2};
+}
+function scenePoint(point){
+  if(!stream) return point;
+  if(!anchor) return;
+  const {a,b,c,d,x,y}=anchor;
+  const dx=point.x-x,dy=point.y-y,det=a*d-b*c;
+  return {x:center.x+(d*dx-c*dy)/det,y:center.y+(-b*dx+a*dy)/det};
+}
+function locateAnchor(){
+  const bounds=cameraBounds();
+  sampleCtx.drawImage(video,bounds.x*.4,bounds.y*.375,bounds.width*.4,bounds.height*.375);
+  const {data}=sampleCtx.getImageData(0,0,sample.width,sample.height);
+  const colors=Array.from({length:3},()=>({x:0,y:0,count:0}));
+  for(let i=0;i<data.length;i+=4){
+    const r=data[i],g=data[i+1],b=data[i+2];
+    let color;
+    if(r>110 && r-g>65 && r-b>52) color=colors[0];
+    else if(g>95 && g-r>47 && g-b>45) color=colors[1];
+    else if(b>100 && b-r>52 && b-g>42) color=colors[2];
+    else continue;
+    color.x+=(i/4)%sample.width;
+    color.y+=Math.floor(i/4/sample.width);
+    color.count++;
+  }
+  if(colors.some(color=>color.count<22 || color.count>4500)) return;
+  const [red,green,blue]=colors.map(color=>({x:color.x/color.count/.4,y:color.y/color.count/.375}));
+  const a=(green.x-red.x)/420,b=(green.y-red.y)/420;
+  const c=(blue.x-red.x)/340,d=(blue.y-red.y)/340;
+  if(a*d-b*c<.016 || Math.hypot(a,b)>1.55 || Math.hypot(c,d)>1.55) return;
+  const x=red.x+(green.x-red.x)*.53+(blue.x-red.x)*.54;
+  const y=red.y+(green.y-red.y)*.53+(blue.y-red.y)*.54;
+  return {a,b,c,d,x,y};
+}
+function draw() {
+  if(stream && video.readyState>=2 && video.videoWidth && video.videoHeight){
+    const bounds=cameraBounds();
+    ctx.drawImage(video,bounds.x,bounds.y,bounds.width,bounds.height);
+  }else{
+    const background = ctx.createRadialGradient(300,210,15,300,240,370);
+    background.addColorStop(0,'#3e7356');background.addColorStop(1,'#16372d');
+    ctx.fillStyle=background;ctx.fillRect(0,0,600,480);
+  }
+  if(!stream || anchor){
+  ctx.save();
+  if(anchor){
+    const {a,b,c,d,x,y}=anchor;
+    ctx.transform(a,b,c,d,x,y);
+    ctx.translate(-center.x,-center.y);
+  }
+  const shadow = ctx.createRadialGradient(300,355,10,300,355,143);
+  shadow.addColorStop(0,'#0b231ab0');shadow.addColorStop(1,'#0b231a00');
+  ctx.save();ctx.translate(0,250);ctx.scale(1,.3);dot(300,355,143,shadow);ctx.restore();
+  dot(center.x,center.y,radius-2,'#ffe0a0');
+  for(let i=0;i<10;i++){
+    const a=i*Math.PI/5;
+    ctx.save();ctx.translate(center.x,center.y);ctx.rotate(a);
+    const pulp=ctx.createLinearGradient(0,0,108,0);
+    pulp.addColorStop(0,'#f17b16');pulp.addColorStop(.65,'#ffb745');pulp.addColorStop(1,'#ff8c24');
+    ctx.fillStyle=pulp;ctx.beginPath();ctx.moveTo(11,-2);ctx.quadraticCurveTo(50,-24,100,-29);
+    ctx.quadraticCurveTo(116,0,100,29);ctx.quadraticCurveTo(48,25,11,3);ctx.closePath();ctx.fill();
+    for(let k=0;k<21;k++) dot(31+(k*23)%68,(k*13)%29-14,1.5,'#ffeb9b70');
+    ctx.restore();
+  }
+  dot(center.x,center.y,8,'#ffebbd');
+  const cursor=pointer || hand;
+  const hovered = grab?.part || target(cursor && scenePoint(cursor));
+  for (const part of parts) {
+    if(part.removed) continue;
+    const x=center.x+part.x*part.amount,y=center.y+part.y*part.amount;
+    const peel=ctx.createRadialGradient(x-36,y-50,6,x,y,134);
+    peel.addColorStop(0,'#ffca5c');peel.addColorStop(.55,'#f79021');peel.addColorStop(1,'#c64c0b');
+    ctx.beginPath();ctx.moveTo(x,y);ctx.arc(x,y,radius,part.angle-Math.PI/4+.012,part.angle+Math.PI/4-.012);ctx.closePath();
+    ctx.fillStyle=peel;ctx.fill();
+    ctx.save();ctx.clip();
+    for(let k=0;k<170;k++){
+      const angle=part.angle+((k*137)%179/179-.5)*Math.PI/2;
+      const r=15+(k*79)%108;
+      dot(x+Math.cos(angle)*r,y+Math.sin(angle)*r,1,k%2?'#7e32052d':'#fff3a95c');
+    }
+    ctx.restore();
+    const h=handle(part);
+    dot(h.x,h.y,part===hovered?18:13,'#73360769');
+    dot(h.x,h.y,part===hovered?9:6,'#fff2cc');
+  }
+  ctx.restore();
+  }
+  if (hand) {
+    ctx.beginPath();ctx.arc(hand.x,hand.y,pinched?9:13,0,Math.PI*2);
+    ctx.lineWidth=3;ctx.strokeStyle=pinched?'#fff0a9':'#d2ffdf';ctx.stroke();
+    dot(hand.x,hand.y,3,'#fff');
+  }
+  requestAnimationFrame(draw);
+}
+function pointerPoint(event) {
+  const rect=scene.getBoundingClientRect();
+  return {x:(event.clientX-rect.left)*600/rect.width,y:(event.clientY-rect.top)*480/rect.height};
+}
+scene.addEventListener('pointerdown',event=>{
+  if (!event.isPrimary || event.button!==0) return;
+  pointer=pointerPoint(event);
+  const point=scenePoint(pointer);
+  if(point) start(point,'pointer');
+  scene.setPointerCapture(event.pointerId);
+});
+scene.addEventListener('pointermove',event=>{
+  if (!event.isPrimary) return;
+  pointer=pointerPoint(event);
+  const point=scenePoint(pointer);
+  if(point) move(point,'pointer');
+});
+scene.addEventListener('pointerleave',()=>{pointer=undefined;});
+scene.addEventListener('pointerup',event=>{
+  if (!event.isPrimary) return;
+  const point=scenePoint(pointerPoint(event));
+  if(point) move(point,'pointer');
+  finish('pointer',Boolean(point));
+  if(event.pointerType!=='mouse') pointer=undefined;
+});
+for (const name of ['pointercancel','lostpointercapture']) {
+  scene.addEventListener(name,event=>{if(event.isPrimary){pointer=undefined;finish('pointer',false);}});
+}
+document.querySelector('#reset').onclick=()=>{
+  grab=undefined;
+  for(const part of parts){part.amount=0;part.removed=false;}
+  progress.textContent='Снято частей кожуры — 0 из 4';
+};
+function stopCamera() {
+  cancelAnimationFrame(frame);
+  stream?.getTracks().forEach(track=>track.stop());
+  stream=undefined;video.srcObject=null;video.hidden=true;
+  hand=undefined;anchor=undefined;pinched=false;lastTime=-1;finish('hand',false);
+  camera.textContent='Включить камеру';
+}
+let lastSeen=0;
+function track(now) {
+  if (!stream) return;
+  try {
+    if (video.readyState >= 2 && video.currentTime !== lastTime) {
+      lastTime=video.currentTime;
+      const next=locateAnchor();
+      if(!next){
+        anchor=undefined;hand=undefined;pinched=false;
+        finish('hand',false);finish('pointer',false);
+        if(status.textContent!=='Покажи камере все три цветные точки.') status.textContent='Покажи камере все три цветные точки.';
+        frame=requestAnimationFrame(track);
+        return;
+      }
+      anchor=anchor ? Object.fromEntries(Object.keys(next).map(key=>[key,.25*anchor[key]+.75*next[key]])) : next;
+      const points=model?.detectForVideo(video,now).landmarks[0];
+      if(points){
+        lastSeen=now;
+        const tip=points[8], thumb=points[4], aspect=video.videoWidth/video.videoHeight;
+        const measured=(a,b)=>Math.hypot((a.x-b.x)*aspect,a.y-b.y);
+        const ratio=measured(tip,thumb)/Math.max(.015,measured(points[0],points[9]));
+        const bounds=cameraBounds();
+        const raw={x:bounds.x+tip.x*bounds.width,y:bounds.y+tip.y*bounds.height};
+        hand=hand?{x:.28*hand.x+.72*raw.x,y:.28*hand.y+.72*raw.y}:raw;
+        const closed=ratio<(pinched ? .43 : .28);
+        const point=scenePoint(hand);
+        if(closed && !pinched) start(point,'hand');
+        if(closed) move(point,'hand');
+        if(!closed && pinched) finish('hand',true);
+        pinched=closed;
+        const message=grab?.source==='hand'?'Тяни к краю, затем разожми пальцы.':'Рука найдена. Наведи палец на точку.';
+        if(status.textContent!==message) status.textContent=message;
+      } else if(now-lastSeen>220){
+        hand=undefined;pinched=false;finish('hand',false);
+        const message=model?'Метка найдена. Покажи камере руку.':'Метка найдена. Можно тянуть кожуру пальцем по экрану.';
+        if(status.textContent!==message) status.textContent=message;
+      }
+    }
+    frame=requestAnimationFrame(track);
+  } catch {
+    stopCamera();
+    status.textContent='Распознавание прервалось. Включи камеру снова или используй мышь.';
+  }
+}
+camera.onclick=async()=>{
+  if(stream){stopCamera();status.textContent='Камера выключена. Можно играть мышью.';return;}
+  camera.disabled=true;
+  try{
+    if(!navigator.mediaDevices?.getUserMedia){
+      status.textContent='Открой файл в Chrome или Edge. Для веб-страницы нужен HTTPS или localhost.';
+      return;
+    }
+    status.textContent='Разреши доступ к камере в браузере.';
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}}});
+    video.srcObject=stream;await video.play();
+    status.textContent='Загружается модель распознавания руки…';
+    if(!model){
+      const root='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304';
+      try{
+        const {FilesetResolver,HandLandmarker}=await import(root+'/vision_bundle.mjs');
+        const files=await FilesetResolver.forVisionTasks(root+'/wasm');
+        model=await HandLandmarker.createFromOptions(files,{
+          baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:'CPU'},
+          runningMode:'VIDEO',numHands:1
+        });
+      }catch(error){
+        console.warn('Модель распознавания руки недоступна',error);
+      }
+    }
+    status.textContent='Покажи камере все три цветные точки.';
+    camera.textContent='Выключить камеру';
+    frame=requestAnimationFrame(track);
+  }catch(error){
+    stopCamera();
+    status.textContent=error.name==='NotAllowedError'?'Разреши использование камеры в настройках браузера.':
+      error.name==='NotFoundError'?'Камера не найдена. Используй мышь или подключи камеру.':
+      'Не удалось запустить камеру или загрузить модель. Проверь интернет и доступ к камере.';
+  }finally{camera.disabled=false;}
+};
+window.addEventListener('pagehide',stopCamera);
+draw();
+</script>
+</html>
